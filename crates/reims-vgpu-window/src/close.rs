@@ -58,6 +58,9 @@ pub(crate) enum Answer {
     Cancel,
     /// No question could show: nothing happens, as for Cancel, and the OS's side logs why.
     Unshown,
+    /// The client handles the close without powering the VM off here.
+    #[cfg(target_os = "windows")]
+    Delegated,
 }
 
 /// The process's questions: whether one is open, and whether the person has chosen Turn Off.
@@ -111,6 +114,8 @@ pub(crate) fn answered(answer: Answer) -> bool {
         Answer::TurnOff => "the person chose Turn Off: the host turns the VM off",
         Answer::Cancel => "the close is cancelled, or its window ended: the host is not told",
         Answer::Unshown => "no question showed: the host is not told, and the VM runs on",
+        #[cfg(target_os = "windows")]
+        Answer::Delegated => "the close question was handed to Reims-Go",
     };
     log::info!(target: "reims_vgpu_window", "{said}");
     tell
@@ -119,6 +124,15 @@ pub(crate) fn answered(answer: Answer) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_delegated_close_keeps_the_vm_running_and_allows_another_question() {
+        let mut asks = Asks::default();
+        assert_eq!(asks.request(true), Step::Ask);
+        assert!(!asks.answered(Answer::Delegated));
+        assert_eq!(asks.request(true), Step::Ask);
+    }
 
     /// A close asks only where the host would hear of it, and while a question is open another
     /// close asks nothing

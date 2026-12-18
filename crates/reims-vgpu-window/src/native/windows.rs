@@ -24,18 +24,13 @@
 //!   3.4.18's code, `WIN_GrabKeyboard`). No hook sees Win+L or Ctrl+Alt+Del: they stay
 //!   Windows' own. Windows calls the hook on that thread, so it is answered
 //!   between the thread's events and jobs.
-//! - **The host's input method is off** in every window ([`input_method_off`]): the guest takes
-//!   keys, not text, and an input method (IME) that composes, as Japanese, Chinese and Korean
-//!   ones do, would compose the keys typed in the window and show its own composition over it,
-//!   while each key reached the guest too: SDL sends a key the IME takes (`VK_PROCESSKEY`) with
-//!   the scan code its message carries. SDL turns the input method off as it makes each window
-//!   (`WIN_StopTextInput`), but keeps one input method state for the process, set up from its
-//!   first window, whose input context alone it then takes away (read from SDL 3.4.18's code,
-//!   `IME_Init`, `IME_Disable`, `WIN_WindowProc`): the second and later windows kept theirs. So
-//!   the library takes away each window's input context itself as SDL makes it, before it shows
-//!   (`ImmAssociateContextEx` with no context and no flags), on the UI thread, which made it. SDL
-//!   gives a window a context again only as text input starts (`SDL_StartTextInput`), which the
-//!   library never calls, and its first window as its video ends (`IME_Quit`).
+//! - **Host text** ([`text`]): where the client supplies its loopback input endpoint and token,
+//!   each window restores its default IME context after SDL removed it. A subclass receives
+//!   Unicode injection and complete IME results, including sent messages SDL's queue hook does
+//!   not see; composing keys do not also become guest USB keys. A worker forwards committed text
+//!   without blocking the window, checks the response and logs a failure before disabling the
+//!   bridge. With no bridge, every window has the host's input method off ([`input_method_off`])
+//!   and keys go to the guest as before. No SDL text-input session is started.
 //! - **The compositor's GPU**: Windows names none to a window's client ([`compositor_device`]),
 //!   so the window presents on the runtime's device, as a window does where Linux names none.
 //! - **The release chord's keys** ([`HOST_OS`]): the Windows keys are SDL's GUI keys, the keys
@@ -93,7 +88,9 @@
 //!   display's end sends it Cancel ([`end_message_box`]).
 
 use std::cell::{Cell, RefCell};
-use std::ffi::c_void;
+use std::ffi::{OsStr, c_void};
+use std::os::windows::process::CommandExt;
+use std::process::Command;
 use std::ptr::{NonNull, null, null_mut};
 use std::sync::OnceLock;
 
@@ -110,7 +107,7 @@ use windows_sys::Win32::System::Com::{
     CoUninitialize,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, GetCurrentThreadId};
 use windows_sys::Win32::UI::Input::Ime::{ImmAssociateContextEx, ImmGetContext, ImmReleaseContext};
 use windows_sys::Win32::UI::Shell::TaskbarList;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -127,8 +124,44 @@ use crate::geometry::Shape;
 use crate::grab::HostOs;
 use crate::sdl::units::{self, Edge, Units};
 
+mod text;
+
 /// The OS whose names the title gives the release chord's keys: Ctrl+Alt+Win (the module doc).
 pub(super) const HOST_OS: HostOs = HostOs::Windows;
+
+/// The client's close request, with its VM name passed as one argument, never through a shell.
+fn client_close_command(executable: &OsStr, name: &str) -> Option<Command> {
+    if executable.is_empty() || name.is_empty() {
+        return None;
+    }
+    let mut command = Command::new(executable);
+    command.arg(format!("--close-vm={name}")).creation_flags(CREATE_NO_WINDOW);
+    Some(command)
+}
+
+/// Hands the close question to the client that started this VM; failure keeps the OS dialog.
+pub(super) fn request_client_close() -> bool {
+    let (Some(executable), Ok(name)) = (
+        std::env::var_os("REIMS_GO_VM_CLOSE_EXE"),
+        std::env::var("REIMS_GO_VM_CLOSE_NAME"),
+    ) else {
+        return false;
+    };
+    let Some(mut command) = client_close_command(&executable, &name) else {
+        return false;
+    };
+    match command.status() {
+        Ok(status) if status.success() => true,
+        Ok(status) => {
+            log::warn!(target: "reims_vgpu_window", "client close request failed ({status}); using the OS question");
+            false
+        }
+        Err(error) => {
+            log::warn!(target: "reims_vgpu_window", "client close request could not start ({error}); using the OS question");
+            false
+        }
+    }
+}
 
 /// The GPU the compositor composites SDL's window on: none known on Windows (the module doc).
 ///
@@ -203,10 +236,10 @@ pub(super) unsafe fn handle_of(window: *mut SDL_Window) -> *mut c_void {
     }
 }
 
-/// Turns the host's input method off in SDL's window `window`, titled `title` (the module doc,
-/// "The host's input method is off"): the window is given no input context, so no input method
-/// composes the keys typed in it. Where SDL names no window handle, or the window still has a
-/// context after it (`has_input_context`), it is logged.
+/// Applies the host text policy to SDL's new window: a configured bridge restores the default
+/// IME context SDL removed and installs its subclass; otherwise the context is taken away, so
+/// the guest alone composes physical keys. Where SDL names no handle, or the latter policy
+/// leaves a context (`has_input_context`), it is logged.
 ///
 /// # Safety
 ///
@@ -214,6 +247,13 @@ pub(super) unsafe fn handle_of(window: *mut SDL_Window) -> *mut c_void {
 pub(super) unsafe fn input_method_off(window: *mut SDL_Window, title: &str) {
     // SAFETY: the caller's promise.
     let hwnd = unsafe { handle_of(window) };
+    if !hwnd.is_null() {
+        // SAFETY: SDL's new window, on this thread, before it shows. The bridge registers none
+        // when it is not configured or healthy, so the ordinary policy below stays in effect.
+        if unsafe { text::enable_window(hwnd) } {
+            return;
+        }
+    }
     let refused = if hwnd.is_null() {
         Some("SDL names no window handle")
     } else {
@@ -253,6 +293,7 @@ unsafe fn has_input_context(hwnd: HWND) -> bool {
 /// Sets SDL's hook of the UI thread's window messages (the module doc, "Modal loops"), as SDL's
 /// video starts on it.
 pub(super) fn hook_messages() {
+    text::start();
     // SAFETY: SDL's video runs on this thread; the hook is a function, with no data of its own.
     unsafe { SDL_SetWindowsMessageHook(Some(message_hook), null_mut()) };
 }
@@ -692,6 +733,17 @@ fn hresult(result: HRESULT) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_client_close_passes_the_vm_name_as_one_literal_argument() {
+        let executable = OsStr::new(r"C:\Program Files\Reims Go\reims-go.exe");
+        let name = "Mac 测试 ' \" & --literal";
+        let command = client_close_command(executable, name).unwrap();
+        assert_eq!(command.get_program(), executable);
+        assert_eq!(command.get_args().collect::<Vec<_>>(), [OsStr::new(&format!("--close-vm={name}"))]);
+        assert!(client_close_command(OsStr::new(""), name).is_none());
+        assert!(client_close_command(executable, "").is_none());
+    }
 
     /// A Windows build's title names the release chord in Windows' keys, Ctrl+Alt+Win: the
     /// constant the SDL thread passes is Windows' (the module doc), not Linux's Super.

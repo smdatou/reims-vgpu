@@ -6894,6 +6894,19 @@ fn scale_in_120ths(scale: f64) -> u32 {
     scale
 }
 
+/// Keep the guest's density stable as a fixed-size display moves or resizes.
+fn fixed_mode_scale(scale: f64, mode_width: u32, host_screen_width: Option<u32>) -> f64 {
+    if !(scale.is_finite() && scale > 0.0) || mode_width == 0 {
+        return scale;
+    }
+    match host_screen_width.filter(|&w| w > 0) {
+        Some(screen_w) => {
+            (scale * (f64::from(mode_width) / f64::from(screen_w))).max(scale.min(1.0))
+        }
+        None => scale,
+    }
+}
+
 /// The display's window as the device's [`Screen`] (the module doc).
 pub(crate) struct WindowScreen {
     /// The window.
@@ -7511,13 +7524,18 @@ impl Screen for WindowScreen {
     /// which the device tells the guest (`DISPLAY_CHANGED`).
     fn mode(&self) -> Mode {
         let drawn = *self.shown.drawable.lock();
-        let pixels = drawn.map_or_else(
-            || {
-                let (w, h) = self.window.offered().unwrap_or((1920, 1080));
-                (u64::from(w), u64::from(h))
-            },
-            |d| d.pixels,
-        );
+        // Reims-Go can lock the guest mode while the user resizes the host window.
+        let fixed = cfg!(windows) && reims_vgpu_window::env::settings().fixed_mode;
+        let offered = || {
+            self.window.offered().map(|(w, h)| (u64::from(w), u64::from(h)))
+        };
+        let seen = drawn.map(|d| d.pixels);
+        let pixels = if fixed {
+            offered().or(seen)
+        } else {
+            seen.or_else(offered)
+        }
+        .unwrap_or((1920, 1080));
         let (width, height) = match self.window.shape() {
             Some(shape) => geometry::offered_mode_shaped(pixels, shape),
             None => geometry::offered_mode(pixels),
@@ -7527,8 +7545,14 @@ impl Screen for WindowScreen {
         Mode {
             width: clamp(width),
             height: clamp(height),
-            refresh_mhz: on.map_or(self.refresh_mhz, |s| hz_to_mhz(s.refresh_hz)),
-            scale_120ths: drawn.map_or(0, |d| scale_in_120ths(d.scale)),
+            refresh_mhz: on.as_ref().map_or(self.refresh_mhz, |s| hz_to_mhz(s.refresh_hz)),
+            scale_120ths: drawn.map_or(0, |d| {
+                scale_in_120ths(if fixed {
+                    fixed_mode_scale(d.scale, clamp(width), on.as_ref().map(|s| s.pixels.0))
+                } else {
+                    d.scale
+                })
+            }),
         }
     }
 

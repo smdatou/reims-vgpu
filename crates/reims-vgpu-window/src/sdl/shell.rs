@@ -369,6 +369,7 @@ pub(crate) fn event(event: &SDL_Event) {
         k if k == SDL_EVENT_MOUSE_WHEEL.0 => unsafe { event.wheel.windowID.0 },
         k if (k == SDL_EVENT_DROP_BEGIN.0
             || k == SDL_EVENT_DROP_FILE.0
+            || (k == SDL_EVENT_DROP_TEXT.0 && crate::env::settings().host_drop_text)
             || k == SDL_EVENT_DROP_COMPLETE.0)
             && crate::env::settings().host_drop_url.is_some() =>
         unsafe { event.drop.windowID.0 },
@@ -447,14 +448,23 @@ impl Shell {
                 // SDL's cursor is the process's: another window may have hidden it.
                 self.over_image = false;
                 self.refresh_cursor();
+                #[cfg(any(target_os = "windows", target_os = "linux"))]
+                {
+                    if k == SDL_EVENT_WINDOW_MOUSE_LEAVE.0 {
+                        self.input.mouse_left()
+                    } else {
+                        self.input.mouse_entered()
+                    }
+                }
+                #[cfg(not(any(target_os = "windows", target_os = "linux")))]
                 false
             }
             k if k == SDL_EVENT_DROP_BEGIN.0 => {
                 self.drop_begin();
                 false
             }
-            k if k == SDL_EVENT_DROP_FILE.0 => {
-                self.drop_file(event);
+            k if k == SDL_EVENT_DROP_FILE.0 || k == SDL_EVENT_DROP_TEXT.0 => {
+                self.drop_data(event, k == SDL_EVENT_DROP_TEXT.0);
                 false
             }
             k if k == SDL_EVENT_DROP_COMPLETE.0 => {
@@ -496,14 +506,14 @@ impl Shell {
         }
     }
 
-    /// A file fell on this window at the event's point: its path joins the batch. SDL owns the
+    /// A file or text fell on this window: its data joins the batch. SDL owns the
     /// event's string only until the next event (`event.drop.data`), so it is copied here, at
     /// once; a path that is not UTF-8 is taken lossily.
-    fn drop_file(&mut self, event: &SDL_Event) {
+    fn drop_data(&mut self, event: &SDL_Event, text: bool) {
         if crate::env::settings().host_drop_url.is_none() {
             return;
         }
-        // SAFETY: a DROP_FILE event; its point and its path are SDL's, valid for this call.
+        // SAFETY: a DROP_FILE or DROP_TEXT event; its point and its path are SDL's, valid for this call.
         let (x, y, data) = unsafe {
             (
                 f64::from(event.drop.x),
@@ -515,10 +525,14 @@ impl Shell {
             return;
         }
         // SAFETY: `data` is SDL's NUL-terminated path for this event, copied out at once.
-        let path = unsafe { CStr::from_ptr(data) }
-            .to_string_lossy()
-            .into_owned();
-        self.batch.file(x, y, path);
+        let value = unsafe { CStr::from_ptr(data) }.to_string_lossy();
+        if text {
+            if crate::env::settings().host_drop_text {
+                self.batch.text(x, y, &value);
+            }
+        } else {
+            self.batch.file(x, y, value.into_owned());
+        }
     }
 
     /// A drop of files onto this window completed at the event's point: where the batch holds

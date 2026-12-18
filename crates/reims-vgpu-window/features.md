@@ -32,6 +32,10 @@ them; its `manual` checks are on a Linux host's guest boot.
 | `REIMS_VGPU_WINDOW_IMPL=sdl` | macOS, built with the `macos-sdl` feature (on by default): SDL3's window in place of AppKit's ("On macOS through SDL3" below) |
 | `REIMS_VGPU_WINDOW_HOST_DROP_URL=http://127.0.0.1:7311/host-drop` | files dropped on a window are posted there, the launcher's bridge ("On Linux" below); the literal loopback URL and nothing else, off when unset |
 | `REIMS_VGPU_WINDOW_HOST_DROP_TOKEN=…` | the bearer token such a post carries; none when unset or empty |
+| `REIMS_GO_DROP_URL`, `REIMS_GO_DROP_TOKEN` | Reims-Go's fallback endpoint and matching token when the canonical host-drop endpoint is unset; only its authenticated `/v1/host-drop` bridge also accepts text |
+| `REIMS_VGPU_WINDOW_CAPTURE=0` | leave keyboard and pointer ungrabbed; default on |
+| `REIMS_VGPU_WINDOW_FIXED_MODE=1` | keep the configured guest mode while the window scales the image; default off |
+| `REIMS_VGPU_WINDOW_RELEASE_KEYS=Ctrl+Shift+F12` | an additional release shortcut, with the default chord still available; Reims-Go's capture plugin can supply the shortcut and release-on-leave preference |
 
 Unset or unparsable values give the defaults below.
 `test: env::unset_or_unparsable_values_are_the_defaults`,
@@ -39,6 +43,20 @@ Unset or unparsable values give the defaults below.
 `test: env::borderless_takes_the_usual_words`,
 `test: env::the_screen_list_is_all_or_nothing`,
 `test: env::every_variable_is_named_for_the_window`
+
+- A canonical host-drop endpoint is authoritative even when empty or invalid; its token is
+  never taken from the Reims-Go alias. Text drops require the authenticated Reims-Go route.
+  `test: env::drop_aliases_preserve_explicit_choices_and_keep_matching_tokens`,
+  `test: env::only_the_authenticated_reims_go_endpoint_accepts_text_drops`
+- Capture and fixed guest mode preserve unset defaults and explicit launcher choices.
+  `test: env::capture_and_fixed_mode_keep_defaults_and_explicit_choices`
+- A custom release shortcut lifts held keys without sending its last key to the guest; mouse
+  leave can release keys and buttons until the pointer returns. Upstream's default release
+  chord and keyboard diagnostics remain available.
+  `test: native::sdl_thread::input::a_custom_shortcut_releases_the_grab_and_keeps_its_last_key`,
+  `test: native::sdl_thread::input::the_mouse_leaving_releases_the_grab_until_it_returns_when_enabled`
+- On Windows a client-managed close delegates to Reims-Go without powering the guest off here;
+  a failed delegation still shows the system dialog. `manual`
 
 ## Opening
 

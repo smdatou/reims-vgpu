@@ -169,6 +169,8 @@ pub fn pointer_outside_image(dragging: bool) -> bool {
 /// Whether the window holds the keyboard grab (the module doc).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Grab {
+    /// The launcher's capture setting rejects keyboard grabs.
+    disabled: bool,
     /// The release chord gave the shell its keys, until the window next gains the keyboard.
     released: bool,
 }
@@ -179,10 +181,15 @@ impl Grab {
         Grab::default()
     }
 
+    /// Keep host shortcuts even when focus returns.
+    pub fn disabled() -> Grab {
+        Grab { disabled: true, ..Grab::default() }
+    }
+
     /// Whether the window on `host` asks for the keyboard grab: where its OS takes one, until the
     /// release chord (the module doc). The OS holds it only while the window has the keyboard.
     pub fn holds_keyboard(&self, host: HostOs) -> bool {
-        host.grabs_the_keyboard() && !self.released
+        host.grabs_the_keyboard() && !self.disabled && !self.released
     }
 
     /// The window gained the keyboard: the grab is held again after a release. Whether it was
@@ -215,6 +222,15 @@ impl Grab {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_disabled_capture_stays_disabled_after_refocusing() {
+        let mut grab = Grab::disabled();
+        assert!(!grab.holds_keyboard(HostOs::Windows));
+        grab.release();
+        grab.focus_gained();
+        assert!(!grab.holds_keyboard(HostOs::Windows));
+    }
 
     const CHORD: Modifiers = Modifiers {
         control: true,

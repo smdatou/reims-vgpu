@@ -20,6 +20,14 @@
 //!   value. Default: off.
 //! - `REIMS_VGPU_WINDOW_HOST_DROP_TOKEN`: the bearer token such a post carries; empty is none.
 //!   Default: none.
+//! - Reims-Go's `REIMS_GO_DROP_URL` and `REIMS_GO_DROP_TOKEN` are fallback host-drop values
+//!   only when the canonical endpoint is unset. An authenticated `/v1/host-drop` bridge also
+//!   accepts text. A canonical endpoint keeps its own token and remains file-only.
+//! - `REIMS_VGPU_WINDOW_CAPTURE=0` leaves input ungrabbed (default: on), and
+//!   `REIMS_VGPU_WINDOW_FIXED_MODE=1` keeps the configured guest display mode (default: off).
+//! - `REIMS_VGPU_WINDOW_RELEASE_KEYS`, or `REIMS_PLUGIN_LOCAL_CAPTURE_SHORTCUT_KEYS` when
+//!   unset, adds a release shortcut. `REIMS_PLUGIN_LOCAL_CAPTURE_SHORTCUT_RELEASE_ON_LEAVE`
+//!   releases input on mouse leave. The built-in release chord remains available.
 
 use std::sync::OnceLock;
 
@@ -37,6 +45,16 @@ pub const REFRESH_RATE_MAX_HZ: f64 = 1000.0;
 pub const HOST_DROP_URL_VAR: &str = "REIMS_VGPU_WINDOW_HOST_DROP_URL";
 /// The host-drop post's bearer token's variable.
 pub const HOST_DROP_TOKEN_VAR: &str = "REIMS_VGPU_WINDOW_HOST_DROP_TOKEN";
+/// The launcher's capture switch.
+pub const CAPTURE_VAR: &str = "REIMS_VGPU_WINDOW_CAPTURE";
+/// The launcher's fixed guest display mode switch.
+pub const FIXED_MODE_VAR: &str = "REIMS_VGPU_WINDOW_FIXED_MODE";
+/// An additional release shortcut.
+pub const RELEASE_KEYS_VAR: &str = "REIMS_VGPU_WINDOW_RELEASE_KEYS";
+const PLUGIN_RELEASE_KEYS_VAR: &str = "REIMS_PLUGIN_LOCAL_CAPTURE_SHORTCUT_KEYS";
+const PLUGIN_RELEASE_ON_LEAVE_VAR: &str = "REIMS_PLUGIN_LOCAL_CAPTURE_SHORTCUT_RELEASE_ON_LEAVE";
+/// Capture stays enabled when no launcher preference is set.
+pub const CAPTURE_DEFAULT: bool = true;
 /// What the variables say.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -48,6 +66,16 @@ pub struct Settings {
     pub window_impl: WindowImpl,
     /// The one refresh rate each display offers, in thousandths of a hertz; `None` when unset.
     pub refresh_mhz: Option<u32>,
+    /// Whether the launcher permits keyboard grabs and pointer locks.
+    pub capture: bool,
+    /// Keep offering the configured guest mode instead of the window's pixels.
+    pub fixed_mode: bool,
+    /// An additional release shortcut supplied by the launcher.
+    pub release_keys: Option<String>,
+    /// Release captured input when the mouse leaves the window.
+    pub release_on_leave: bool,
+    /// The selected bridge accepts text drops as well as files.
+    pub host_drop_text: bool,
     /// Where files dropped on a guest window are posted, the loopback URL of
     /// `REIMS_VGPU_WINDOW_HOST_DROP_URL`; `None` (host-drop off) when unset, empty, or not that
     /// URL.
@@ -83,6 +111,11 @@ impl Default for Settings {
             screens: Vec::new(),
             window_impl: WindowImpl::AppKit,
             refresh_mhz: None,
+            capture: CAPTURE_DEFAULT,
+            fixed_mode: false,
+            release_keys: None,
+            release_on_leave: false,
+            host_drop_text: false,
             host_drop_url: None,
             host_drop_token: None,
         }
@@ -170,6 +203,27 @@ fn parse_screens(value: &str) -> Option<Vec<usize>> {
         .collect()
 }
 
+/// A canonical endpoint is authoritative, even when explicitly empty or invalid. Keep its
+/// token in the same namespace so an alias can never send a token to another endpoint.
+fn select_drop_values<'a>(url: Option<&'a str>, token: Option<&'a str>, compat_url: Option<&'a str>, compat_token: Option<&'a str>) -> (Option<&'a str>, Option<&'a str>, bool) {
+    if url.is_some() { (url, token, false) } else { (compat_url, compat_token, true) }
+}
+
+fn text_drop_bridge(compat: bool, url: Option<&str>, token: Option<&HostDropToken>) -> bool {
+    compat && token.is_some() && url.and_then(crate::host_drop::parse_host_drop_url)
+        .is_some_and(|url| url.path == "/v1/host-drop")
+}
+
+/// Capture defaults on; only an explicit false value disables it.
+pub fn parse_capture(value: Option<&str>) -> bool {
+    value.is_none_or(|value| !["0", "false", "no", "off"].iter().any(|off| value.trim().eq_ignore_ascii_case(off)))
+}
+
+/// Fixed guest mode defaults off.
+pub fn parse_fixed_mode(value: Option<&str>) -> bool {
+    value.is_some_and(parse_switch)
+}
+
 /// The process's settings, read from its environment the first time they are asked for. A
 /// value that is not UTF-8 counts as unset.
 pub fn settings() -> &'static Settings {
@@ -177,19 +231,33 @@ pub fn settings() -> &'static Settings {
     SETTINGS.get_or_init(|| {
         let var = |name: &str| std::env::var(name).ok();
         let (borderless, screens) = (var(BORDERLESS_VAR), var(SCREENS_VAR));
-        let (drop_url, drop_token) = (var(HOST_DROP_URL_VAR), var(HOST_DROP_TOKEN_VAR));
-        let host_drop_url = host_drop_url(drop_url.as_deref());
+        let canonical_url = var(HOST_DROP_URL_VAR);
+        let canonical_token = var(HOST_DROP_TOKEN_VAR);
+        let compat_url = var("REIMS_GO_DROP_URL");
+        let compat_token = var("REIMS_GO_DROP_TOKEN");
+        let (drop_url, drop_token, compat) = select_drop_values(
+            canonical_url.as_deref(), canonical_token.as_deref(),
+            compat_url.as_deref(), compat_token.as_deref(),
+        );
+        let host_drop_url = host_drop_url(drop_url);
+        let token = host_drop_token(drop_token);
+        let host_drop_text = text_drop_bridge(compat, host_drop_url.as_deref(), token.as_ref());
         // Read once, here: an unusable endpoint is logged once, and neither value is logged.
-        if drop_url.as_deref().is_some_and(|v| !v.trim().is_empty()) && host_drop_url.is_none() {
+        if drop_url.is_some_and(|v| !v.trim().is_empty()) && host_drop_url.is_none() {
             log::warn!(
                 target: "reims_vgpu_window",
-                "{HOST_DROP_URL_VAR} is not http://127.0.0.1:<port>/<path>: host-drop stays off"
+                "the host-drop endpoint is not http://127.0.0.1:<port>/<path>: host-drop stays off"
             );
         }
         Settings {
             window_impl: parse_impl(var(IMPL_VAR).as_deref()),
             refresh_mhz: parse_refresh_rate(var(REFRESH_RATE_VAR).as_deref()),
-            host_drop_token: host_drop_token(drop_token.as_deref()),
+            capture: parse_capture(var(CAPTURE_VAR).as_deref()),
+            fixed_mode: parse_fixed_mode(var(FIXED_MODE_VAR).as_deref()),
+            release_keys: var(RELEASE_KEYS_VAR).or_else(|| var(PLUGIN_RELEASE_KEYS_VAR)),
+            release_on_leave: var(PLUGIN_RELEASE_ON_LEAVE_VAR).as_deref().is_some_and(parse_switch),
+            host_drop_token: token,
+            host_drop_text,
             host_drop_url,
             ..parse(borderless.as_deref(), screens.as_deref())
         }
@@ -325,6 +393,37 @@ mod tests {
         let printed = format!("{settings:?} {:?}", settings.host_drop_token);
         assert!(!printed.contains("sekrit"), "{printed}");
         assert!(printed.contains("host_drop_token"), "{printed}");
+    }
+
+    #[test]
+    fn drop_aliases_preserve_explicit_choices_and_keep_matching_tokens() {
+        assert_eq!(select_drop_values(None, Some("unused"), Some("compat"), Some("ct")), (Some("compat"), Some("ct"), true));
+        assert_eq!(select_drop_values(Some(""), None, Some("compat"), Some("ct")), (Some(""), None, false));
+        assert_eq!(select_drop_values(Some("bad"), Some("token"), Some("compat"), Some("ct")), (Some("bad"), Some("token"), false));
+    }
+
+    #[test]
+    fn only_the_authenticated_reims_go_endpoint_accepts_text_drops() {
+        let token = host_drop_token(Some("test-token"));
+        assert!(text_drop_bridge(true, Some("http://127.0.0.1:19847/v1/host-drop"), token.as_ref()));
+        assert!(!text_drop_bridge(false, Some("http://127.0.0.1:19847/v1/host-drop"), token.as_ref()));
+        assert!(!text_drop_bridge(true, Some("http://127.0.0.1:19847/v1/host-drop"), None));
+        assert!(!text_drop_bridge(true, Some("http://127.0.0.1:19847/other/v1/host-drop"), token.as_ref()));
+        assert!(!text_drop_bridge(true, Some("http://localhost:19847/v1/host-drop"), token.as_ref()));
+    }
+
+    #[test]
+    fn capture_and_fixed_mode_keep_defaults_and_explicit_choices() {
+        assert!(parse_capture(None));
+        assert!(!parse_fixed_mode(None));
+        for value in ["0", "false", "NO", " off "] {
+            assert!(!parse_capture(Some(value)));
+            assert!(!parse_fixed_mode(Some(value)));
+        }
+        for value in ["1", "true", "YES", " on "] {
+            assert!(parse_capture(Some(value)));
+            assert!(parse_fixed_mode(Some(value)));
+        }
     }
 
     /// The settings are read once and kept

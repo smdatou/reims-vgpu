@@ -15945,6 +15945,16 @@ fn outputs_are_cached_where_the_kext_makes_caches_and_the_video_lands_in_them() 
     }
 }
 
+#[test]
+fn fixed_mode_keeps_density_at_least_one_and_scales_supersampled_modes() {
+    assert_eq!(fixed_mode_scale(1.25, 1280, Some(2560)), 1.0);
+    assert_eq!(fixed_mode_scale(1.25, 3840, Some(1920)), 2.5);
+    assert_eq!(fixed_mode_scale(1.25, 1280, None), 1.25);
+    assert_eq!(fixed_mode_scale(1.25, 1280, Some(0)), 1.25);
+    assert_eq!(fixed_mode_scale(1.25, 0, Some(1920)), 1.25);
+    assert!(fixed_mode_scale(f64::NAN, 1280, Some(1920)).is_nan());
+}
+
 /// The display's scale goes to the guest in 120ths of a pixel a point, rounded to nearest, and as
 /// 0 where the window's backing scale is not a positive number
 #[test]

@@ -38,6 +38,9 @@ const QUEUE: usize = 8;
 /// The worker thread's stack.
 const STACK: usize = 1024 * 1024;
 
+/// Same UTF-8 bound as Reims-Go's maintained window. Never paste a truncated command.
+const MAX_TEXT_BYTES: usize = 128 * 1024;
+
 /// One drop being gathered, for one display: the last point a file fell at, and the files so
 /// far, in the order they fell.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -48,6 +51,8 @@ pub(crate) struct DropBatch {
     pub(crate) points: (f64, f64),
     /// The files fallen so far.
     pub(crate) paths: Vec<String>,
+    text: String,
+    oversized: bool,
 }
 
 impl DropBatch {
@@ -55,8 +60,7 @@ impl DropBatch {
     pub(crate) fn new(display_index: u32) -> DropBatch {
         DropBatch {
             display_index,
-            points: (0.0, 0.0),
-            paths: Vec::new(),
+            ..DropBatch::default()
         }
     }
 
@@ -64,6 +68,26 @@ impl DropBatch {
     pub(crate) fn begin(&mut self) {
         self.points = (0.0, 0.0);
         self.paths.clear();
+        self.text.clear();
+        self.oversized = false;
+    }
+
+    /// SDL can split one selection into chunks. Prefer files when both are offered.
+    pub(crate) fn text(&mut self, x: f64, y: f64, chunk: &str) {
+        if self.oversized || !self.paths.is_empty() {
+            return;
+        }
+        let separator = !self.text.is_empty();
+        if self.text.len() + usize::from(separator) + chunk.len() > MAX_TEXT_BYTES {
+            self.oversized = true;
+            log::warn!("host-drop: dropped text exceeds the size limit");
+            return;
+        }
+        self.points = (x, y);
+        if separator {
+            self.text.push('\n');
+        }
+        self.text.push_str(chunk);
     }
 
     /// A file fell at `(x, y)`, in the window's points: it joins the batch, and that point
@@ -78,16 +102,20 @@ impl DropBatch {
     /// batch is empty again.
     pub(crate) fn complete(&mut self, x: f64, y: f64) -> Option<CompletedDrop> {
         let paths = std::mem::take(&mut self.paths);
+        let text = std::mem::take(&mut self.text);
+        let oversized = std::mem::take(&mut self.oversized);
+        let text = (paths.is_empty() && !oversized && !text.is_empty()).then_some(text);
         let points = if (x, y) != (0.0, 0.0) {
             (x, y)
         } else {
             self.points
         };
         self.points = (0.0, 0.0);
-        (!paths.is_empty()).then_some(CompletedDrop {
+        (!paths.is_empty() || text.is_some()).then_some(CompletedDrop {
             display_index: self.display_index,
             points,
             paths,
+            text,
         })
     }
 }
@@ -101,6 +129,8 @@ pub(crate) struct CompletedDrop {
     pub(crate) points: (f64, f64),
     /// The files that fell.
     pub(crate) paths: Vec<String>,
+    /// Selected text for a Reims-Go drop with no files.
+    pub(crate) text: Option<String>,
 }
 
 /// A completed drop at its place over the guest's image, as posted: the point as a fraction of
@@ -117,6 +147,8 @@ pub(crate) struct DropPayload {
     pub(crate) in_image: bool,
     /// The files that fell.
     pub(crate) paths: Vec<String>,
+    /// Selected text for a Reims-Go drop with no files.
+    pub(crate) text: Option<String>,
 }
 
 impl DropPayload {
@@ -129,6 +161,7 @@ impl DropPayload {
             norm_y,
             in_image,
             paths: drop.paths,
+            text: drop.text,
         }
     }
 }
@@ -222,7 +255,12 @@ pub(crate) fn payload_json(payload: &DropPayload) -> String {
         }
         out.push_str(&json_string(path));
     }
-    out.push_str("]}");
+    out.push(']');
+    if let Some(text) = &payload.text {
+        out.push_str(",\"text\":");
+        out.push_str(&json_string(text));
+    }
+    out.push('}');
     out
 }
 
@@ -276,7 +314,11 @@ fn send_within(
     within: Duration,
 ) -> Result<(), String> {
     let deadline = now().saturating_add(within);
-    let request = build_request(url, token, &payload_json(payload));
+    let body = payload_json(payload);
+    if payload.text.is_some() && body.len() > 256 * 1024 {
+        return Err("host-drop: text exceeds the JSON body limit".to_owned());
+    }
+    let request = build_request(url, token, &body);
     let at = SocketAddr::from(([127, 0, 0, 1], url.port));
     let mut stream = TcpStream::connect_timeout(&at, left(deadline)?)
         .map_err(|e| format!("connecting to 127.0.0.1:{}: {e}", url.port))?;
@@ -445,6 +487,7 @@ mod tests {
             norm_y: 0.25,
             in_image: true,
             paths: vec!["/tmp/a.txt".to_owned()],
+            text: None,
         }
     }
 
@@ -461,6 +504,7 @@ mod tests {
                 display_index: 3,
                 points: (50.0, 60.0),
                 paths: vec!["/a".to_owned(), "/b".to_owned()],
+                text: None,
             })
         );
         // The batch is empty again.
@@ -478,6 +522,7 @@ mod tests {
                 display_index: 0,
                 points: (1.0, 2.0),
                 paths: vec!["/x".to_owned()],
+                text: None,
             })
         );
     }
@@ -505,11 +550,47 @@ mod tests {
                 display_index: 2,
                 points: (9.0, 9.0),
                 paths: vec!["/new".to_owned()],
+                text: None,
             })
         );
     }
 
     /// With no endpoint, SDL's drop events are left as they are; with one, file drops are on
+    #[test]
+    fn text_drop_is_one_utf8_payload_and_files_take_priority() {
+        let mut batch = DropBatch::new(1);
+        batch.text(1.0, 2.0, "\u{4e2d}\u{6587}");
+        batch.text(4.0, 5.0, "\"test\"");
+        let done = batch.complete(0.0, 0.0).unwrap();
+        assert_eq!(done.points, (4.0, 5.0));
+        assert!(done.paths.is_empty());
+        assert_eq!(done.text.as_deref(), Some("\u{4e2d}\u{6587}\n\"test\""));
+        let mut p = payload();
+        p.paths.clear();
+        p.text = done.text;
+        assert!(payload_json(&p).ends_with("\"paths\":[],\"text\":\"\u{4e2d}\u{6587}\\n\\\"test\\\"\"}"));
+        assert!(batch.complete(0.0, 0.0).is_none());
+        batch.text(1.0, 1.0, "discard");
+        batch.file(3.0, 4.0, "/a".to_owned());
+        batch.text(1.0, 1.0, "discard");
+        let file = batch.complete(0.0, 0.0).unwrap();
+        assert_eq!(file.paths, ["/a"]);
+        assert_eq!(file.text, None);
+    }
+
+    #[test]
+    fn text_drop_resets_and_never_sends_an_oversized_prefix() {
+        let mut batch = DropBatch::new(0);
+        batch.text(1.0, 1.0, "x");
+        batch.begin();
+        assert!(batch.complete(0.0, 0.0).is_none());
+        batch.text(1.0, 1.0, &"x".repeat(MAX_TEXT_BYTES));
+        batch.text(1.0, 1.0, "\u{4e2d}");
+        assert!(batch.complete(0.0, 0.0).is_none());
+        batch.text(1.0, 1.0, "next");
+        assert_eq!(batch.complete(0.0, 0.0).unwrap().text.as_deref(), Some("next"));
+    }
+
     #[test]
     fn with_no_endpoint_sdls_drop_events_are_left_alone() {
         assert_eq!(file_drop_events(false), None);
@@ -589,6 +670,7 @@ mod tests {
                 display_index: 2,
                 points: (580.0, 200.0),
                 paths: vec!["C:\\dr\"op\\f.txt".to_owned()],
+                text: None,
             },
             &image,
         );
@@ -600,6 +682,7 @@ mod tests {
                 norm_y: 0.25,
                 in_image: true,
                 paths: vec!["C:\\dr\"op\\f.txt".to_owned()],
+                text: None,
             }
         );
         assert_eq!(
@@ -622,6 +705,7 @@ mod tests {
                 display_index: 1,
                 points: (10.0, 700.0),
                 paths: vec!["/x".to_owned()],
+                text: None,
             },
             &image,
         );

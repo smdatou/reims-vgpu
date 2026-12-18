@@ -3,7 +3,8 @@
 //! events and the work posted to the UI thread go on, and the windows' frames keep drawing.
 //!
 //! - **On Windows** it is the system's message box, which the window owns
-//!   (`super::super::windows`, `ask_in_a_message_box`), for every close.
+//!   (`super::super::windows`, `ask_in_a_message_box`), unless Reims-Go accepted the request
+//!   and presents its own close choices. A failed delegation still asks the system's question.
 //! - **On Linux** it is zenity's question (`zenity`), where the window draws no question of its
 //!   own (`super::sdl`, `overlay_unshown`) and zenity is installed. zenity is a process of its
 //!   own, which the window does not own; it is run as SDL 3.4.18 runs it for a message box
@@ -168,7 +169,11 @@ pub(super) fn ask(id: u64, parent: *mut SDL_Window, ids: Vec<u64>) {
             #[cfg(target_os = "linux")]
             let answer = zenity(OsStr::new("zenity"), id);
             #[cfg(target_os = "windows")]
-            let answer = super::super::windows::ask_in_a_message_box(owner, id);
+            let answer = if super::super::windows::request_client_close() {
+                Some(Answer::Delegated)
+            } else {
+                super::super::windows::ask_in_a_message_box(owner, id)
+            };
             let ended = DIALOGS.lock().done(id);
             super::ui::post(move || match (ended, answer) {
                 (true, _) => super::sdl::finish(id, &ids, Answer::Cancel),

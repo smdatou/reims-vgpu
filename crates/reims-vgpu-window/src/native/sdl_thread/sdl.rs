@@ -153,6 +153,14 @@ impl Input {
         self.0.focus_lost().held_changed
     }
 
+    pub(crate) fn mouse_left(&mut self) -> bool {
+        self.0.mouse_left().held_changed
+    }
+
+    pub(crate) fn mouse_entered(&mut self) -> bool {
+        self.0.mouse_entered().held_changed
+    }
+
     /// The compositor took the keyboard while the window keeps its focus (the module doc): every
     /// key and button held is lifted.
     #[cfg(target_os = "linux")]
@@ -174,7 +182,7 @@ impl Input {
 
     /// What the title ends with: the release chord while something holds
     /// ([`input::Input::title_suffix`]).
-    pub(crate) fn title_suffix(&self) -> &'static str {
+    pub(crate) fn title_suffix(&self) -> std::borrow::Cow<'static, str> {
         self.0.title_suffix()
     }
 
@@ -329,6 +337,9 @@ pub(crate) fn open(window: &Arc<Window>, borderless: bool, _taken: &[Frame]) -> 
                     .and_then(|callbacks| callbacks.beyond.clone()),
                 callbacks.and_then(|callbacks| callbacks.motion),
             )
+            .with_capture(crate::env::settings().capture)
+            .with_release_shortcut(crate::env::settings().release_keys.as_deref().and_then(input::ReleaseShortcut::parse))
+            .with_release_on_leave(crate::env::settings().release_on_leave)
             .staying_away_after_drops(!warps),
         ),
         state: State {

@@ -49,12 +49,17 @@ pub(crate) fn sdl_error() -> String {
 /// SDL has them, and the shell ignores every drop, as it did before host drops. Called on the
 /// thread SDL's video runs on, once it has started.
 pub(crate) fn gate_drop_events() {
-    use sdl3_sys::everything::{SDL_EVENT_DROP_FILE, SDL_SetEventEnabled};
+    use sdl3_sys::everything::{SDL_EVENT_DROP_FILE, SDL_EVENT_DROP_TEXT, SDL_SetEventEnabled};
 
     let endpoint = crate::env::settings().host_drop_url.is_some();
     if let Some(enabled) = crate::host_drop::file_drop_events(endpoint) {
         // SAFETY: SDL's video runs and its event type is its own constant.
         unsafe { SDL_SetEventEnabled(SDL_EVENT_DROP_FILE.0, enabled) };
+    }
+    if endpoint {
+        // SAFETY: SDL's video runs and the type is its own constant. Custom file endpoints
+        // keep text disabled; only the authenticated Reims-Go bridge accepts the text field.
+        unsafe { SDL_SetEventEnabled(SDL_EVENT_DROP_TEXT.0, crate::env::settings().host_drop_text) };
     }
 }
 
