@@ -1,0 +1,4 @@
+ctl-adapter/.debug/
+ctl-adapter/bin/
+__pycache__/
+*.pyc
